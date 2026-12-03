@@ -64,7 +64,8 @@ export default class TicketValidationService {
 
     if (ticketAuxiliar) {
       ticketAuxiliar.status = 'WAITING_SALE'
-      ticketAuxiliar.messageId = ''
+      // NULL e não '' porque message_id tem índice único (tickets_validation_code_unique)
+      ticketAuxiliar.messageId = null
       ticketAuxiliar.validatedAt = null
       await ticketAuxiliar.save()
     }
