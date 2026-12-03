@@ -37,7 +37,7 @@ type getTickets = {
   groupId?: number
   vendorName?: string
   vendorWhatsapp?: string
-  validated?: number
+  validated?: number | string
   paid?: number
 }
 
