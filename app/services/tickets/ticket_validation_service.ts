@@ -1,4 +1,5 @@
 import Ticket from '#models/ticket'
+import TicketAuxiliar from '#models/ticket_auxiliar'
 import TicketAuxiliarTable from '#models/ticket_auxiliar_table'
 import TicketWhatsappMessage from '#models/ticket_whatsapp_message'
 import { DateTime } from 'luxon'
@@ -40,7 +41,8 @@ export default class TicketValidationService {
    * @param ticketNumber - Número do ticket
    */
   static async invalidateTicket(ticketNumber: string) {
-    const ticket = await Ticket.query().where('ticket_number', ticketNumber).first()
+    // Usa a tabela de tickets auxiliar do env (TICKETS_AUXILIAR_TABLE), com número sem prefixo
+    const ticket = await TicketAuxiliar.query().where('ticket_number', ticketNumber).first()
 
     if (!ticket) {
       throw new Error('Ticket não encontrado')
