@@ -10,6 +10,10 @@ export default class Tenant extends BaseModel {
   @column()
   declare name: string
 
+  /** Cliente (organizador) dono deste tenant. Nulo para tenants anteriores ao cadastro de clientes. */
+  @column({ columnName: 'client_id' })
+  declare clientId: number | null
+
   @column.dateTime({ autoCreate: true })
   declare createdAt: DateTime
 

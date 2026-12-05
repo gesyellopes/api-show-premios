@@ -156,10 +156,26 @@ export default class RaffleRoundsController {
     if (!round) {
       return { success: false, message: 'Round not found' }
     }
+    if (round.status !== 'scheduled') {
+      return { success: false, message: 'Somente rodadas que ainda não foram iniciadas podem ser excluídas' }
+    }
 
     await round.delete()
 
     return { success: true, message: 'Round deleted successfully' }
+  }
+
+  /**
+   * GET /raffle/round/:id/panel?raffle_id=
+   * Estado da rodada para a tela do sorteio (painel).
+   */
+  async panel({ params, request }: HttpContext) {
+    const roundId = Number(params.id)
+    const raffleId = Number(request.input('raffle_id'))
+    if (!roundId) return { success: false, message: 'Invalid round ID' }
+    if (!raffleId) return { success: false, message: 'raffle_id is required' }
+
+    return RoundService.getPanel({ raffleId, roundId })
   }
 
   //Export CSV
@@ -171,6 +187,9 @@ export default class RaffleRoundsController {
     }
 
     const csvContent = await RoundService.exportRoundTicketsToCSV(roundId);
+    if (!csvContent.success || csvContent.data === undefined) {
+      return response.notFound({ success: false, message: csvContent.message ?? 'Round not found' });
+    }
 
     response.header('Content-Type', 'text/csv');
     response.header('Content-Disposition', `attachment; filename=\"round_${roundId}.csv\"`);

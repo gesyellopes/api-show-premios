@@ -10,6 +10,15 @@ export default class Event extends BaseModel {
   @column()
   declare name: string
 
+  @column()
+  declare slug: string | null
+
+  @column()
+  declare prefix: string | null
+
+  @column({ columnName: 'quantity_tickets' })
+  declare quantityTickets: number
+
   @column({ columnName: 'organization_id' })
   declare organizationId: number | null
 

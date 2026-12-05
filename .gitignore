@@ -2,6 +2,7 @@
 node_modules
 build
 tmp
+BD_SHOW_PREMIOS_-_15.000_CARTELAS.xlsm
 
 # Secrets
 .env

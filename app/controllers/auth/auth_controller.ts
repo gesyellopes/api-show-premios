@@ -85,18 +85,33 @@ export default class AuthController {
     return user
   }
 
-  async refresh({ auth }: HttpContext) {
-    const user = auth.use('api').user!
+  /**
+   * POST /auth/refresh
+   * Header: Authorization: Bearer <refreshToken>
+   * Rotaciona: invalida o refresh token usado e devolve um novo par.
+   */
+  async refresh({ auth, response }: HttpContext) {
+    const guard = auth.use('api')
+    const user = guard.user!
+    const current = user.currentAccessToken
 
-    // invalida o refresh token atual
-    await auth.use('api').invalidateToken()
+    if (!current.abilities.includes('refresh')) {
+      return response.unauthorized({ message: 'Refresh token inválido.' })
+    }
 
-    const newAccessToken = await auth.use('api').createToken(user, ['*'], {
+    await guard.invalidateToken()
+
+    const accessToken = await guard.createToken(user, ['*'], {
       expiresIn: '15m',
     })
 
+    const refreshToken = await guard.createToken(user, ['refresh'], {
+      expiresIn: '30d',
+    })
+
     return {
-      accessToken: newAccessToken,
+      accessToken,
+      refreshToken,
     }
   }
 

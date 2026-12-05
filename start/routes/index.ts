@@ -20,6 +20,8 @@ import './tickets.js'
 import './reports.js'
 import './messaging.js'
 import './raffles.js'
+import './events.js'
+import './clients.js'
 
 /**
  * ============================================================================

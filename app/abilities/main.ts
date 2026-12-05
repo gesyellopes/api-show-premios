@@ -3,7 +3,7 @@ import User from '#models/user'
 
 export const access = Bouncer.ability((user: User, permission: string) => {
   // Lógica de Super Admin (recomendado pela doc fazer dentro da ability ou no .before() de classe)
-  if (user.role === 'super_admin') return true
+  if (user.role === 'super_admin' || user.role === 'admin') return true
 
   const acl = {
     manager: [

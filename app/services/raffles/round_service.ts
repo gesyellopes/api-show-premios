@@ -1,97 +1,115 @@
-//import Ticket from "#models/ticket";
-//import RaffleRoundTicket from "#models/raffle_round_ticket";
 import RaffleRound from '#models/raffle_round'
+import Raffle from '#models/raffle'
+import TicketWhatsappMessage from '#models/ticket_whatsapp_message'
 import db from '@adonisjs/lucid/services/db'
 import { DateTime } from 'luxon'
 import env from '#start/env'
+import SettingsService, { RAFFLE_AUTO_CLOSE_ON_WINNER } from '#services/settings/settings_service'
 
-// event_id dos tickets (TICKETS_AUXILIAR_TABLE) usados nos sorteios
-const TICKETS_EVENT_ID = 3
+/*
+|--------------------------------------------------------------------------
+| Serviço do sorteio
+|--------------------------------------------------------------------------
+| Fonte da verdade da numeração: tabelas official_cards e official_card_numbers
+| (cartelas oficiais AJUDE, 15.000 cartelas, independente de evento).
+|
+| Identidade da cartela nas tabelas de sorteio: ticket_number (6 dígitos).
+| Não usamos mais os IDs das tabelas de tickets, porque os IDs do banco
+| principal e do auxiliar não correspondem entre si.
+|
+| Elegíveis de uma rodada: cartelas validadas (validated = 1) na tabela
+| auxiliar TICKETS_AUXILIAR_TABLE. Gravadas na rodada no momento do início.
+|
+| raffle_round_tickets.ticket_id passa a ser official_cards.id nas rodadas
+| iniciadas a partir desta versão. Rodadas antigas mantêm os IDs originais.
+*/
+
+const WINNER_HITS = 20
+const MIN_BALL = 1
+const MAX_BALL = 75
+const INSERT_CHUNK = 1000
 
 type StartParams = {
   roundId: number
 }
 
-type callNumberParamsSchema = {
-  raffleId: Number
-  roundId: Number
-  numberToCall: Number
-  drawOrder: Number
+type CallNumberParams = {
+  raffleId: number
+  roundId: number
+  numberToCall: number
 }
 
-type removeCallNumberParamsSchema = {
-  raffleId: Number
-  roundId: Number
-  numberToCall: Number
+type RemoveCallNumberParams = {
+  raffleId: number
+  roundId: number
+  numberToCall: number
 }
 
-type checkTicketHitsParams = {
-  called_number: number
-  raffle_id: number
-  round_id: number
-}
+type RoundCheck = { id: number; raffle_id: number; status: string }
 
 export default class RoundService {
-  //Função para exportar os tickets de um round em um csv num padrão específico
-  static async exportRoundTicketsToCSV(roundId: number) {
-    //Busco na tabela raffle_round_tickets todos os tickets daquele round
-    //Ele tem uma coluna ticket_number que é o número da cartela
-    //O csv terá duas colunas ticket_number,unligible
-    //Em ticket number ele irá trazer todos os registros que estão na tabela tickets, e os que não estão em raffle_round_tickets ele irá marcar como unligible = X
-    //Gero o CSV e entrego ele pronto para download
+  /**
+   * Trava a rodada (SELECT ... FOR UPDATE) dentro da transação, para que chamadas
+   * concorrentes de número na mesma rodada não dupliquem draw_order nem acertos.
+   */
+  private static async lockRound(trx: any, roundId: number, raffleId: number) {
+    const rows: RoundCheck[] = (
+      await trx.rawQuery(
+        'SELECT id, raffle_id, status FROM raffle_rounds WHERE id = ? FOR UPDATE',
+        [roundId]
+      )
+    )[0]
 
+    const round = rows[0]
+    if (!round) return { error: 'Round not found' as const }
+    if (Number(round.raffle_id) !== Number(raffleId)) {
+      return { error: 'Round does not belong to this raffle' as const }
+    }
+    return { round }
+  }
+
+  //Exporta TODAS as cartelas oficiais, marcando com X as que não estão elegíveis na rodada
+  static async exportRoundTicketsToCSV(roundId: number) {
     const round = await RaffleRound.find(roundId)
     if (!round) {
       return { success: false, message: 'Round not found' }
     }
 
-    //const raffleId = round.raffleId;
-    //Busco todos os tickets do raffle
-    const allTicketsResult: any = await db.connection('secondary').rawQuery(
-      `
-          SELECT ticket_number
-          FROM ${env.get('TICKETS_AUXILIAR_TABLE')}
+    // Universo do CSV: as cartelas do evento do sorteio (tabela auxiliar).
+    // Marca X nas validadas (validated = 1).
+    const raffle = await Raffle.find(round.raffleId)
+    if (!raffle) {
+      return { success: false, message: 'Raffle not found' }
+    }
+
+    const cards: { ticket_number: string; validated: number | null }[] = (
+      await db.connection('secondary').rawQuery(
+        `SELECT ticket_number, validated
+           FROM ${env.get('TICKETS_AUXILIAR_TABLE')}
           WHERE event_id = ?
-          ORDER BY ticket_number ASC
-        `,
-      [TICKETS_EVENT_ID]
-    )
+          ORDER BY ticket_number ASC`,
+        [raffle.eventId]
+      )
+    )[0]
 
-    const allTickets = allTicketsResult[0] || []
-
-    //Busco os tickets do round
-    const roundTicketsResult: any = await db.rawQuery(
-      `
-            SELECT ticket_number
-            FROM raffle_round_tickets
-            WHERE round_id = ?
-        `,
-      [roundId]
-    )
-
-    const roundTicketsSet = new Set(
-      roundTicketsResult[0]?.map((row: any) => row.ticket_number) || []
-    )
-
-    //Monta o CSV
-    let csvContent = 'ticket_number,unligible\n'
-
-    for (const ticket of allTickets) {
-      const ticketNumber = ticket.ticket_number
-      const unligible = roundTicketsSet.has(ticketNumber) ? '' : 'X'
-      csvContent += `${ticketNumber},${unligible}\n`
+    let csvContent = 'ticket_number,validated\n'
+    for (const card of cards) {
+      csvContent += `${card.ticket_number},${card.validated === 1 ? 'X' : ''}\n`
     }
 
     return { success: true, data: csvContent }
   }
 
-  //Encerrar Round
+  //Encerrar Round: só faz sentido para rodada em andamento
   static async closeRound(params: { roundId: number }) {
     const { roundId } = params
 
     const round = await RaffleRound.find(roundId)
     if (!round) {
       return { success: false, message: 'Round not found' }
+    }
+    if (round.status !== 'running') {
+      return { success: false, message: `Rodada está ${round.status}, não pode ser encerrada` }
     }
 
     round.status = 'closed'
@@ -101,393 +119,408 @@ export default class RoundService {
     return { success: true, message: 'Round closed successfully' }
   }
 
+  //Iniciar Round: grava as cartelas elegíveis (validadas) como participantes da rodada
   static async startRound(params: StartParams) {
     const { roundId } = params
 
-    //Busco aqui as informações do round
     const round = await RaffleRound.find(roundId)
-
     if (!round) {
       return { success: false, message: 'Round not found' }
     }
-
-    //Busca tickets do banco secondary
-    const validatedTicketsResult: any = await db.connection('secondary').rawQuery(
-      `
-            SELECT id, ticket_number
-            FROM ${env.get('TICKETS_AUXILIAR_TABLE')}
-            WHERE validated = 1
-              AND event_id = ?
-        `,
-      [TICKETS_EVENT_ID]
-    )
-
-    const validatedTickets = validatedTicketsResult[0] || []
-
-    //Insere no banco principal
-    let ticketsCount = 0
-    if (validatedTickets.length > 0) {
-      const placeholders = validatedTickets
-        .map(() => '(?, ?, ?, ?, 1, NULL, NOW(), NOW())')
-        .join(',')
-      const bindings: any[] = []
-
-      validatedTickets.forEach((ticket: any) => {
-        bindings.push(round.raffleId, roundId, ticket.id, ticket.ticket_number)
-      })
-
-      const result = await db.rawQuery(
-        `
-              INSERT INTO raffle_round_tickets (raffle_id, round_id, ticket_id, ticket_number, eligible, ineligible_reason, created_at, updated_at)
-              VALUES ${placeholders}
-          `,
-        bindings
-      )
-
-      ticketsCount = result[0]?.affectedRows || 0
+    if (round.status !== 'scheduled') {
+      return { success: false, message: `Rodada está ${round.status}, só rodadas agendadas podem ser iniciadas` }
     }
 
-    const jsDate: Date = new Date()
-
-    //Atualizo o status do round para 'running' e salvo a contagem de tickets
-    round.status = 'running'
-    round.ticketsCount = ticketsCount
-    round.startAt = DateTime.fromJSDate(jsDate)
-    await round.save()
-
-    return {
-      success: true,
-      data: {
-        roundId,
-        raffleId: round.raffleId,
-        ticketsCount,
-      },
-    }
-  }
-
-  //Função para chamar número em um round
-  static async callNumber(params: callNumberParamsSchema) {
-    const { raffleId, roundId, numberToCall } = params
-
-    //Verifico se o número já foi chamado neste round
-    const alreadyCalledResult: any = await db.rawQuery(
+    //Cartelas validadas na tabela auxiliar (sem filtro de evento: a numeração é oficial)
+    const validatedResult: any = await db.connection('secondary').rawQuery(
       `
-            SELECT COUNT(*) AS count
-            FROM raffle_round_called_numbers
-            WHERE round_id = ? AND number = ?
-        `,
-      [roundId, numberToCall]
+        SELECT DISTINCT ticket_number
+        FROM ${env.get('TICKETS_AUXILIAR_TABLE')}
+        WHERE validated = 1
+      `
+    )
+    const validatedNumbers: string[] = (validatedResult[0] || []).map((r: any) =>
+      String(r.ticket_number).padStart(6, '0')
     )
 
-    const alreadyCalled = alreadyCalledResult[0][0]?.count > 0
-
-    if (alreadyCalled) {
-      return {
-        success: false,
-        message: `O número ${numberToCall} já foi chamado neste round`,
+    return db.transaction(async (trx) => {
+      const locked = await this.lockRound(trx, roundId, round.raffleId)
+      if ('error' in locked) return { success: false, message: locked.error }
+      if (locked.round.status !== 'scheduled') {
+        return { success: false, message: `Rodada está ${locked.round.status}, só rodadas agendadas podem ser iniciadas` }
       }
-    }
 
-    //Busco o próximo draw_order disponível para este round
-    const maxOrderResult: any = await db.rawQuery(
-      `
-            SELECT COALESCE(MAX(draw_order), 0) AS max_order
-            FROM raffle_round_called_numbers
-            WHERE round_id = ?
-        `,
-      [roundId]
-    )
+      //Resolve cada número validado para a cartela oficial (fonte da verdade)
+      const officialByNumber = new Map<string, number>()
+      for (let i = 0; i < validatedNumbers.length; i += INSERT_CHUNK) {
+        const chunk = validatedNumbers.slice(i, i + INSERT_CHUNK)
+        const found: any[] = (
+          await trx.rawQuery(
+            `SELECT id, card_number FROM official_cards WHERE card_number IN (${chunk.map(() => '?').join(',')})`,
+            chunk
+          )
+        )[0]
+        for (const row of found) officialByNumber.set(row.card_number, row.id)
+      }
 
-    const nextDrawOrder = (maxOrderResult[0][0]?.max_order || 0) + 1
+      const eligible = [...officialByNumber.entries()]
+      const notOfficial = validatedNumbers.length - eligible.length
 
-    //Salvar o número chamado no banco de dados na tabela raffle_round_called_numbers
-    await db.table('raffle_round_called_numbers').insert({
-      tenant_id: 1, //TODO: ajustar tenant_id futuramente
-      raffle_id: raffleId,
-      round_id: roundId,
-      number: numberToCall,
-      draw_order: nextDrawOrder,
-      drawn_at: new Date(),
-      created_at: new Date(),
-      updated_at: new Date(),
-    })
+      const now = new Date()
+      for (let i = 0; i < eligible.length; i += INSERT_CHUNK) {
+        const chunk = eligible.slice(i, i + INSERT_CHUNK)
+        await trx.rawQuery(
+          `
+            INSERT INTO raffle_round_tickets
+              (raffle_id, round_id, ticket_id, ticket_number, eligible, ineligible_reason, created_at, updated_at)
+            VALUES ${chunk.map(() => '(?, ?, ?, ?, 1, NULL, ?, ?)').join(',')}
+          `,
+          chunk.flatMap(([cardNumber, officialId]) => [
+            locked.round.raffle_id,
+            roundId,
+            officialId,
+            cardNumber,
+            now,
+            now,
+          ])
+        )
+      }
 
-    //Chamo o checkTicketHits para conferir os tickets
-    const ticketHitsResult = await this.checkTicketHits({
-      called_number: Number(numberToCall),
-      raffle_id: Number(raffleId),
-      round_id: Number(roundId),
-    })
+      round.useTransaction(trx)
+      round.status = 'running'
+      round.ticketsCount = eligible.length
+      round.startAt = DateTime.fromJSDate(now)
+      await round.save()
 
-    return {
-      success: true,
-      data: {
-        raffleId,
-        roundId,
-        calledNumber: numberToCall,
-        drawOrder: nextDrawOrder,
-        ticketHits: ticketHitsResult.data,
-      },
-    }
-  }
-
-  //Serviço que faz a conferência das cartelas (raffle_round_ticket_hits)
-  static async checkTicketHits(params: checkTicketHitsParams) {
-    const { called_number, raffle_id, round_id } = params
-
-    // OTIMIZAÇÃO: Busca todos os tickets que acertaram o número em UMA ÚNICA QUERY com JOIN
-    const hitTicketsResult: any = await db.rawQuery(
-      `
-            SELECT DISTINCT rrt.ticket_id, rrt.ticket_number
-            FROM raffle_round_tickets rrt
-            INNER JOIN ticket_numbers tn ON tn.ticket_id = rrt.ticket_id
-            WHERE rrt.raffle_id = ? 
-              AND rrt.round_id = ? 
-              AND rrt.eligible = 1
-              AND tn.value = ?
-        `,
-      [raffle_id, round_id, called_number]
-    )
-
-    const hitTickets = hitTicketsResult[0] || []
-
-    if (hitTickets.length === 0) {
       return {
         success: true,
         data: {
-          raffleId: raffle_id,
-          roundId: round_id,
-          calledNumber: called_number,
-          hitsProcessed: 0,
+          roundId,
+          raffleId: round.raffleId,
+          ticketsCount: eligible.length,
+          skippedNotOfficial: notOfficial,
         },
+      }
+    })
+  }
+
+  //Chamar número em uma rodada em andamento
+  static async callNumber(params: CallNumberParams) {
+    const { raffleId, roundId, numberToCall } = params
+
+    if (!Number.isInteger(numberToCall) || numberToCall < MIN_BALL || numberToCall > MAX_BALL) {
+      return { success: false, message: `Número deve estar entre ${MIN_BALL} e ${MAX_BALL}` }
+    }
+
+    return db.transaction(async (trx) => {
+      const locked = await this.lockRound(trx, roundId, raffleId)
+      if ('error' in locked) return { success: false, message: locked.error }
+      if (locked.round.status !== 'running') {
+        return { success: false, message: `Rodada está ${locked.round.status}, não aceita chamada de número` }
+      }
+
+      const alreadyCalled: any[] = (
+        await trx.rawQuery(
+          'SELECT id FROM raffle_round_called_numbers WHERE round_id = ? AND number = ? LIMIT 1',
+          [roundId, numberToCall]
+        )
+      )[0]
+      if (alreadyCalled.length > 0) {
+        return { success: false, message: `O número ${numberToCall} já foi chamado neste round` }
+      }
+
+      const maxOrder: any[] = (
+        await trx.rawQuery(
+          'SELECT COALESCE(MAX(draw_order), 0) AS max_order FROM raffle_round_called_numbers WHERE round_id = ?',
+          [roundId]
+        )
+      )[0]
+      const drawOrder = Number(maxOrder[0].max_order) + 1
+      const now = new Date()
+
+      await trx.rawQuery(
+        `
+          INSERT INTO raffle_round_called_numbers
+            (tenant_id, raffle_id, round_id, number, draw_order, drawn_at, created_at, updated_at)
+          VALUES (1, ?, ?, ?, ?, ?, ?, ?)
+        `,
+        [raffleId, roundId, numberToCall, drawOrder, now, now, now]
+      )
+
+      //Cartelas elegíveis que possuem o número chamado
+      const affected: any[] = (
+        await trx.rawQuery(
+          `
+            SELECT COUNT(*) AS total
+            FROM raffle_round_tickets rrt
+            INNER JOIN official_card_numbers ocn
+              ON ocn.card_number = rrt.ticket_number AND ocn.value = ?
+            WHERE rrt.round_id = ? AND rrt.eligible = 1
+          `,
+          [numberToCall, roundId]
+        )
+      )[0]
+      const hitsProcessed = Number(affected[0].total)
+
+      //Upsert dos acertos. As colunas de vencedor são avaliadas ANTES de hits_count,
+      //assim a comparação usa o valor anterior (sem off-by-one).
+      await trx.rawQuery(
+        `
+          INSERT INTO raffle_round_ticket_hits
+            (tenant_id, raffle_id, round_id, ticket_id, ticket_number, hits_count, last_called_number, last_hit_at, is_winner, won_at, created_at, updated_at)
+          SELECT 1, rrt.raffle_id, rrt.round_id, rrt.ticket_id, rrt.ticket_number, 1, ?, ?, 0, NULL, ?, ?
+          FROM raffle_round_tickets rrt
+          INNER JOIN official_card_numbers ocn
+            ON ocn.card_number = rrt.ticket_number AND ocn.value = ?
+          WHERE rrt.round_id = ? AND rrt.eligible = 1
+          ON DUPLICATE KEY UPDATE
+            won_at = IF(hits_count + 1 >= ${WINNER_HITS}, COALESCE(won_at, ?), won_at),
+            is_winner = IF(hits_count + 1 >= ${WINNER_HITS}, 1, is_winner),
+            hits_count = hits_count + 1,
+            last_called_number = VALUES(last_called_number),
+            last_hit_at = VALUES(last_hit_at),
+            updated_at = VALUES(updated_at)
+        `,
+        [numberToCall, now, now, now, numberToCall, roundId, now]
+      )
+
+      const breakdown = await this.buildBreakdown(trx, roundId)
+
+      // Encerramento automático: com ganhador e a configuração marcada, a rodada fecha na mesma transação
+      let autoClosed = false
+      if (breakdown.isWinner) {
+        const autoClose = await SettingsService.getBoolean(RAFFLE_AUTO_CLOSE_ON_WINNER, false, trx)
+        if (autoClose) {
+          await trx.rawQuery(
+            "UPDATE raffle_rounds SET status = 'closed', decided_at = ?, updated_at = ? WHERE id = ? AND status = 'running'",
+            [now, now, roundId]
+          )
+          autoClosed = true
+        }
+      }
+
+      return {
+        success: true,
+        data: {
+          raffleId,
+          roundId,
+          calledNumber: numberToCall,
+          drawOrder,
+          autoClosed,
+          ticketHits: {
+            raffleId,
+            roundId,
+            calledNumber: numberToCall,
+            hitsProcessed,
+            ...breakdown,
+          },
+        },
+      }
+    })
+  }
+
+  //Desfazer a última chamada de um número: remove o número e recalcula os acertos da rodada do zero
+  static async removeCalledNumber(params: RemoveCallNumberParams) {
+    const { raffleId, roundId, numberToCall } = params
+
+    return db.transaction(async (trx) => {
+      const locked = await this.lockRound(trx, roundId, raffleId)
+      if ('error' in locked) return { success: false, message: locked.error }
+      if (locked.round.status !== 'running') {
+        return { success: false, message: `Rodada está ${locked.round.status}, não aceita alteração de chamadas` }
+      }
+
+      const called: any[] = (
+        await trx.rawQuery(
+          'SELECT id FROM raffle_round_called_numbers WHERE round_id = ? AND number = ? LIMIT 1',
+          [roundId, numberToCall]
+        )
+      )[0]
+      if (called.length === 0) {
+        return { success: false, message: `O número ${numberToCall} não foi chamado neste round` }
+      }
+
+      await trx.rawQuery('DELETE FROM raffle_round_called_numbers WHERE id = ?', [called[0].id])
+
+      //Recalcula os acertos a partir das chamadas restantes (correto mesmo quando a cartela
+      //foi acertada por vários números)
+      await trx.rawQuery('DELETE FROM raffle_round_ticket_hits WHERE round_id = ?', [roundId])
+      await trx.rawQuery(
+        `
+          INSERT INTO raffle_round_ticket_hits
+            (tenant_id, raffle_id, round_id, ticket_id, ticket_number, hits_count, last_called_number, last_hit_at, is_winner, won_at, created_at, updated_at)
+          SELECT 1, rrt.raffle_id, rrt.round_id, rrt.ticket_id, rrt.ticket_number,
+                 COUNT(*),
+                 SUBSTRING_INDEX(GROUP_CONCAT(rcn.number ORDER BY rcn.draw_order DESC), ',', 1),
+                 MAX(rcn.drawn_at),
+                 IF(COUNT(*) >= ${WINNER_HITS}, 1, 0),
+                 IF(COUNT(*) >= ${WINNER_HITS}, MAX(rcn.drawn_at), NULL),
+                 NOW(), NOW()
+          FROM raffle_round_tickets rrt
+          INNER JOIN official_card_numbers ocn ON ocn.card_number = rrt.ticket_number
+          INNER JOIN raffle_round_called_numbers rcn
+            ON rcn.round_id = rrt.round_id AND rcn.number = ocn.value
+          WHERE rrt.round_id = ? AND rrt.eligible = 1
+          GROUP BY rrt.raffle_id, rrt.round_id, rrt.ticket_id, rrt.ticket_number
+        `,
+        [roundId]
+      )
+
+      const last: any[] = (
+        await trx.rawQuery(
+          'SELECT number FROM raffle_round_called_numbers WHERE round_id = ? ORDER BY draw_order DESC LIMIT 1',
+          [roundId]
+        )
+      )[0]
+
+      return {
+        success: true,
+        data: {
+          raffleId,
+          roundId,
+          removedNumber: numberToCall,
+          previousNumber: last[0]?.number ?? null,
+        },
+      }
+    })
+  }
+
+  //Distribuição de acertos da rodada (0 a 20) com os números das cartelas
+  /**
+   * Estado da rodada para a tela do sorteio (painel): dados da rodada,
+   * bolas sorteadas em ordem e quantidade de cartelas por número de acertos.
+   */
+  static async getPanel(params: { raffleId: number; roundId: number }) {
+    const { raffleId, roundId } = params
+
+    const round = await RaffleRound.find(roundId)
+    if (!round || round.raffleId !== raffleId) {
+      return { success: false, message: 'Round not found' }
+    }
+
+    const calledRows: any[] = (
+      await db.rawQuery(
+        'SELECT number, draw_order, drawn_at FROM raffle_round_called_numbers WHERE round_id = ? ORDER BY draw_order ASC',
+        [roundId]
+      )
+    )[0]
+
+    const breakdown = await this.buildBreakdown(db, roundId)
+
+    // Vencedores: cartelas com WINNER_HITS acertos, com o canhoto (ticket_mirror) da tabela auxiliar
+    const winnerRows: any[] = (
+      await db.rawQuery(
+        'SELECT ticket_number FROM raffle_round_ticket_hits WHERE round_id = ? AND hits_count >= ? ORDER BY ticket_number',
+        [roundId, WINNER_HITS]
+      )
+    )[0]
+    const winnerNumbers: string[] = winnerRows.map((r: any) => r.ticket_number)
+
+    // Dados da cartela na tabela auxiliar (canhoto e data de validação), igual à tela de Cartelas
+    const auxByNumber = new Map<string, { mirror: string | null; validatedOn: string | null }>()
+    if (winnerNumbers.length > 0) {
+      const auxRows: any[] = (
+        await db.connection('secondary').rawQuery(
+          `SELECT ticket_number, ticket_mirror, validated_on FROM ${env.get('TICKETS_AUXILIAR_TABLE')} WHERE ticket_number IN (${winnerNumbers.map(() => '?').join(',')})`,
+          winnerNumbers
+        )
+      )[0]
+      for (const r of auxRows) {
+        auxByNumber.set(r.ticket_number, {
+          mirror: r.ticket_mirror ?? null,
+          validatedOn: r.validated_on ? new Date(r.validated_on).toISOString() : null,
+        })
       }
     }
 
-    // OTIMIZAÇÃO: Usa INSERT ... ON DUPLICATE KEY UPDATE para fazer upsert em uma query
-    // Prepara os valores para inserção em lote
-    const placeholders = hitTickets
-      .map(() => '(?, ?, ?, ?, ?, 1, ?, NOW(), 0, NULL, NOW(), NOW())')
-      .join(',')
-    const bindings: any[] = []
-
-    hitTickets.forEach((ticket: any) => {
-      bindings.push(1, raffle_id, round_id, ticket.ticket_id, ticket.ticket_number, called_number)
-    })
-
-    // UPSERT: Insere novos hits ou atualiza existentes em uma única query
-    await db.rawQuery(
-      `
-            INSERT INTO raffle_round_ticket_hits 
-                (tenant_id, raffle_id, round_id, ticket_id, ticket_number, hits_count, last_called_number, last_hit_at, is_winner, won_at, created_at, updated_at)
-            VALUES ${placeholders}
-            ON DUPLICATE KEY UPDATE
-                hits_count = hits_count + 1,
-                last_called_number = VALUES(last_called_number),
-                last_hit_at = NOW(),
-                is_winner = CASE WHEN hits_count + 1 >= 20 THEN 1 ELSE 0 END,
-                won_at = CASE WHEN hits_count + 1 >= 20 THEN NOW() ELSE won_at END,
-                updated_at = NOW()
-        `,
-      bindings
-    )
-
-    // OTIMIZAÇÃO: Busca apenas o count por hits_count (sem GROUP_CONCAT que é lento)
-    const hitsDistributionResult: any = await db.rawQuery(
-      `
-            SELECT 
-                hits_count,
-                COUNT(*) as tickets_count
-            FROM raffle_round_ticket_hits
-            WHERE round_id = ? AND raffle_id = ?
-            GROUP BY hits_count
-            ORDER BY hits_count ASC
-        `,
-      [round_id, raffle_id]
-    )
-
-    const hitsDistribution = hitsDistributionResult[0] || []
-
-    // Query específica para hits = 0 (tickets elegíveis sem nenhum hit ainda)
-    const zeroHitsResult: any = await db.rawQuery(
-      `
-            SELECT COUNT(*) as tickets_count
-            FROM raffle_round_tickets rrt
-            LEFT JOIN raffle_round_ticket_hits rrth 
-                ON rrth.ticket_id = rrt.ticket_id 
-                AND rrth.round_id = rrt.round_id
-            WHERE rrt.round_id = ? 
-              AND rrt.raffle_id = ?
-              AND rrt.eligible = 1
-              AND rrth.id IS NULL
-        `,
-      [round_id, raffle_id]
-    )
-
-    const zeroHitsCount = zeroHitsResult[0][0]?.tickets_count || 0
-
-    // Verifica se há algum winner (hits >= 20)
-    const hasWinner = hitsDistribution.some((item: any) => item.hits_count >= 20)
-
-    // OTIMIZAÇÃO: Busca ticket_numbers apenas para os grupos com hits (limitado e em paralelo)
-    const hitsBreakdown = await Promise.all(
-      Array.from({ length: 20 }, async (_, index) => {
-        const hits = index + 1
-        const found = hitsDistribution.find((item: any) => item.hits_count === hits)
-
-        // Se não tem tickets com esse número de hits, retorna vazio
-        if (!found) {
-          return {
-            hits,
-            count: 0,
-            ticketNumbers: [],
-          }
-        }
-
-        // Busca os ticket_numbers
-        const ticketsResult: any = await db.rawQuery(
-          `
-                    SELECT ticket_number
-                    FROM raffle_round_ticket_hits
-                    WHERE round_id = ? AND raffle_id = ? AND hits_count = ?
-                    ORDER BY ticket_number
-                `,
-          [round_id, raffle_id, hits]
-        )
-
-        const ticketNumbers = ticketsResult[0].map((row: any) => row.ticket_number)
+    // Contato: primeira mensagem validada do WhatsApp (mesma regra da tela de Cartelas)
+    const ticketPrefix = env.get('TICKET_PREFIX', 'AD')
+    const winners = await Promise.all(
+      winnerNumbers.map(async (ticketNumber) => {
+        const aux = auxByNumber.get(ticketNumber)
+        const message = await TicketWhatsappMessage.query()
+          .where('ticket_number', `${ticketPrefix}${ticketNumber}`)
+          .where('status', 'VALIDATED')
+          .orderBy('created_at', 'asc')
+          .first()
 
         return {
-          hits,
-          count: found.tickets_count,
-          ticketNumbers,
+          ticketNumber,
+          hits: WINNER_HITS,
+          mirror: aux?.mirror ?? null,
+          validatedOn: aux?.validatedOn ?? null,
+          whatsappSenderNumber: message?.senderNumber ?? null,
+          whatsappSenderName: message?.senderName ?? null,
         }
       })
     )
 
-    // Busca ticket_numbers para hits = 0
-    let zeroHitsTicketNumbers: string[] = []
-    if (zeroHitsCount > 0) {
-      const zeroTicketsResult: any = await db.rawQuery(
-        `
-                SELECT rrt.ticket_number
-                FROM raffle_round_tickets rrt
-                LEFT JOIN raffle_round_ticket_hits rrth 
-                    ON rrth.ticket_id = rrt.ticket_id 
-                    AND rrth.round_id = rrt.round_id
-                WHERE rrt.round_id = ? 
-                  AND rrt.raffle_id = ?
-                  AND rrt.eligible = 1
-                  AND rrth.id IS NULL
-                ORDER BY rrt.ticket_number
-            `,
-        [round_id, raffle_id]
-      )
-
-      zeroHitsTicketNumbers = zeroTicketsResult[0].map((row: any) => row.ticket_number)
-    }
-
-    // Adiciona hits = 0 no início do array
-    hitsBreakdown.unshift({
-      hits: 0,
-      count: zeroHitsCount,
-      ticketNumbers: zeroHitsTicketNumbers,
-    })
-
     return {
       success: true,
       data: {
-        raffleId: raffle_id,
-        roundId: round_id,
-        calledNumber: called_number,
-        hitsProcessed: hitTickets.length,
-        isWinner: hasWinner,
-        hitsBreakdown,
+        round: {
+          id: round.id,
+          raffleId: round.raffleId,
+          roundNumber: round.roundNumber,
+          description: round.description,
+          prize: round.prize,
+          status: round.status,
+          ticketsCount: round.ticketsCount,
+          startAt: round.startAt,
+          decidedAt: round.decidedAt,
+        },
+        calledNumbers: calledRows.map((r: any) => ({
+          number: Number(r.number),
+          drawOrder: Number(r.draw_order),
+          drawnAt: r.drawn_at,
+        })),
+        isWinner: breakdown.isWinner,
+        winners,
+        // sem a lista de cartelas: o painel só precisa das quantidades
+        hitsBreakdown: breakdown.hitsBreakdown.map((h) => ({ hits: h.hits, count: h.count })),
       },
     }
   }
 
-  //Essa função quero usar para remover um número chamado e fazer o reverso que a callNumber faz
-  static async removeCalledNumber(params: removeCallNumberParamsSchema) {
-    const { raffleId, roundId, numberToCall } = params
+  private static async buildBreakdown(trx: any, roundId: number) {
+    const hitRows: any[] = (
+      await trx.rawQuery(
+        'SELECT hits_count, ticket_number FROM raffle_round_ticket_hits WHERE round_id = ? ORDER BY ticket_number',
+        [roundId]
+      )
+    )[0]
+    const eligibleRows: any[] = (
+      await trx.rawQuery(
+        'SELECT ticket_number FROM raffle_round_tickets WHERE round_id = ? AND eligible = 1 ORDER BY ticket_number',
+        [roundId]
+      )
+    )[0]
 
-    //Verifico se o número foi chamado neste round
-    const calledResult: any = await db.rawQuery(
-      `
-            SELECT id, draw_order
-            FROM raffle_round_called_numbers
-            WHERE round_id = ? AND number = ?
-        `,
-      [roundId, numberToCall]
-    )
-
-    if (!calledResult[0] || calledResult[0].length === 0) {
-      return {
-        success: false,
-        message: `O número ${numberToCall} não foi chamado neste round`,
-      }
+    const byHits = new Map<number, string[]>()
+    const withHits = new Set<string>()
+    for (const row of hitRows) {
+      const hits = Number(row.hits_count)
+      withHits.add(row.ticket_number)
+      if (!byHits.has(hits)) byHits.set(hits, [])
+      byHits.get(hits)!.push(row.ticket_number)
     }
 
-    const removedDrawOrder = calledResult[0][0].draw_order
+    const zero = eligibleRows
+      .map((r: any) => r.ticket_number)
+      .filter((n: string) => !withHits.has(n))
 
-    //Busco o último número chamado ANTES do que está sendo removido
-    const previousNumberResult: any = await db.rawQuery(
-      `
-            SELECT number
-            FROM raffle_round_called_numbers
-            WHERE round_id = ? AND draw_order < ?
-            ORDER BY draw_order DESC
-            LIMIT 1
-        `,
-      [roundId, removedDrawOrder]
-    )
-
-    const previousNumber = previousNumberResult[0]?.[0]?.number || null
-
-    //OTIMIZAÇÃO: Reverte os hits em uma única query
-    //Decrementa hits_count e atualiza last_called_number para o número anterior
-    await db.rawQuery(
-      `
-            UPDATE raffle_round_ticket_hits
-            SET 
-                hits_count = GREATEST(hits_count - 1, 0),
-                last_called_number = ?,
-                last_hit_at = CASE 
-                    WHEN hits_count - 1 > 0 THEN last_hit_at
-                    ELSE NULL
-                END,
-                updated_at = NOW()
-            WHERE round_id = ? 
-              AND last_called_number = ?
-        `,
-      [previousNumber, roundId, numberToCall]
-    )
-
-    //Remove registros com hits_count = 0 (limpeza)
-    await db.rawQuery(
-      `
-            DELETE FROM raffle_round_ticket_hits
-            WHERE round_id = ? AND hits_count = 0
-        `,
-      [roundId]
-    )
-
-    //Removo o número chamado do banco de dados
-    await db.rawQuery(
-      `
-            DELETE FROM raffle_round_called_numbers
-            WHERE round_id = ? AND number = ?
-        `,
-      [roundId, numberToCall]
-    )
+    const hitsBreakdown = [
+      { hits: 0, count: zero.length, ticketNumbers: zero },
+      ...Array.from({ length: WINNER_HITS }, (_, i) => {
+        const hits = i + 1
+        const numbers = byHits.get(hits) ?? []
+        return { hits, count: numbers.length, ticketNumbers: numbers }
+      }),
+    ]
 
     return {
-      success: true,
-      data: {
-        raffleId,
-        roundId,
-        removedNumber: numberToCall,
-        previousNumber: previousNumber,
-      },
+      isWinner: hitRows.some((r: any) => Number(r.hits_count) >= WINNER_HITS),
+      hitsBreakdown,
     }
   }
 }

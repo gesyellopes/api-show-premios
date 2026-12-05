@@ -1,5 +1,7 @@
 import type { HttpContext } from '@adonisjs/core/http'
 import Raffle, { type RaffleStatus } from '#models/raffle'
+import RaffleRound from '#models/raffle_round'
+import db from '@adonisjs/lucid/services/db'
 import RoundService from '#services/raffles/round_service'
 
 const DEFAULT_TENANT_ID = 1
@@ -21,11 +23,79 @@ export default class RafflesController {
       .where('tenant_id', DEFAULT_TENANT_ID)
       .orderBy('id', 'desc')
 
-    return { success: true, data: raffles }
+    // canReport: sorteio com rodadas e todas encerradas (relatório disponível)
+    const ids = raffles.map((r) => r.id)
+    const counts: any[] = ids.length
+      ? (
+          await db.rawQuery(
+            `SELECT raffle_id, COUNT(*) AS total, SUM(status = 'closed') AS closed
+               FROM raffle_rounds WHERE raffle_id IN (${ids.map(() => '?').join(',')})
+              GROUP BY raffle_id`,
+            ids
+          )
+        )[0]
+      : []
+    const countByRaffle = new Map(counts.map((c: any) => [Number(c.raffle_id), c]))
+
+    const data = raffles.map((r) => {
+      const c = countByRaffle.get(r.id)
+      const total = Number(c?.total ?? 0)
+      const closed = Number(c?.closed ?? 0)
+      return { ...r.serialize(), canReport: total > 0 && closed === total }
+    })
+
+    return { success: true, data }
+  }
+
+  /**
+   * GET /raffle/:id/report
+   * Dados completos do relatório: todas as rodadas (encerradas) com início, término,
+   * concorrentes, ganhadores e a ordem de todas as bolas sorteadas.
+   */
+  async report({ params }: HttpContext) {
+    const raffle = await Raffle.query()
+      .where('tenant_id', DEFAULT_TENANT_ID)
+      .where('id', params.id)
+      .first()
+    if (!raffle) return { success: false, message: 'Raffle not found' }
+
+    const rounds = await RaffleRound.query().where('raffle_id', raffle.id).orderBy('round_number', 'asc')
+    if (rounds.length === 0) return { success: false, message: 'Sorteio sem rodadas' }
+    if (rounds.some((r) => r.status !== 'closed')) {
+      return { success: false, message: 'Todas as rodadas precisam estar encerradas para gerar o relatório' }
+    }
+
+    const panels: any[] = await Promise.all(
+      rounds.map((r) => RoundService.getPanel({ raffleId: raffle.id, roundId: r.id }))
+    )
+    const failed = panels.find((p) => !p.success)
+    if (failed) return failed
+
+    return {
+      success: true,
+      data: {
+        raffle: {
+          id: raffle.id,
+          name: raffle.name,
+          eventId: raffle.eventId,
+          eventDate: raffle.eventDate,
+        },
+        generatedAt: new Date().toISOString(),
+        rounds: panels.map((p) => ({
+          ...p.data.round,
+          calledNumbers: p.data.calledNumbers,
+          winners: p.data.winners,
+        })),
+      },
+    }
   }
 
   /**
    * POST /raffles
+   * body: { event_id, name, event_date, status?, ruleset?,
+   *         rounds: [{ description?, prize }] }
+   * Cria o sorteio e suas rodadas em uma única transação.
+   * O número de cada rodada é sequencial (1, 2, 3...) conforme a ordem enviada.
    */
   async store({ request }: HttpContext) {
     const payload = request.only([
@@ -34,6 +104,7 @@ export default class RafflesController {
       'status',
       'event_date',
       'ruleset',
+      'rounds',
     ])
 
     const eventId = Number(payload.event_id)
@@ -48,16 +119,59 @@ export default class RafflesController {
       return { success: false, message: 'Invalid status' }
     }
 
-    const raffle = await Raffle.create({
-      tenantId: DEFAULT_TENANT_ID,
-      eventId,
-      name,
-      status,
-      eventDate,
-      ruleset: payload.ruleset ?? null,
+    const inputRounds = Array.isArray(payload.rounds) ? payload.rounds : []
+    if (inputRounds.length === 0) {
+      return { success: false, message: 'At least one round is required' }
+    }
+
+    const roundsData: { roundNumber: number; description: string | null; prize: string }[] = []
+    for (const [index, round] of inputRounds.entries()) {
+      const prize = String(round?.prize ?? '').trim()
+      if (!prize) {
+        return { success: false, message: `Rodada ${index + 1}: a premiação é obrigatória` }
+      }
+      const description = String(round?.description ?? '').trim()
+      roundsData.push({
+        roundNumber: index + 1,
+        description: description || null,
+        prize,
+      })
+    }
+
+    const result = await db.transaction(async (trx) => {
+      const raffle = await Raffle.create(
+        {
+          tenantId: DEFAULT_TENANT_ID,
+          eventId,
+          name,
+          status,
+          eventDate,
+          ruleset: payload.ruleset ?? null,
+        },
+        { client: trx }
+      )
+
+      const rounds = await RaffleRound.createMany(
+        roundsData.map((r) => ({
+          raffleId: raffle.id,
+          roundNumber: r.roundNumber,
+          description: r.description,
+          prize: r.prize,
+          status: 'scheduled' as const,
+          ticketsCount: null,
+          startAt: null,
+          decidedAt: null,
+        })),
+        { client: trx }
+      )
+
+      return { raffle, rounds }
     })
 
-    return { success: true, data: raffle }
+    return {
+      success: true,
+      data: { ...result.raffle.serialize(), rounds: result.rounds.map((r) => r.serialize()) },
+    }
   }
 
   /**
@@ -129,7 +243,22 @@ export default class RafflesController {
       return { success: false, message: 'Raffle not found' }
     }
 
-    await raffle.delete()
+    const started = await RaffleRound.query()
+      .where('raffle_id', raffle.id)
+      .whereNot('status', 'scheduled')
+      .first()
+    if (started) {
+      return {
+        success: false,
+        message: 'Sorteio com rodada iniciada ou encerrada não pode ser excluído',
+      }
+    }
+
+    // Só existem rodadas agendadas (sem cartelas, bolas ou acertos), então podem ser removidas com o sorteio
+    await db.transaction(async (trx) => {
+      await RaffleRound.query({ client: trx }).where('raffle_id', raffle.id).delete()
+      await raffle.useTransaction(trx).delete()
+    })
 
     return { success: true, message: 'Raffle deleted successfully' }
   }

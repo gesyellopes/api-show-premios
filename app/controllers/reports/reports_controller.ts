@@ -173,6 +173,7 @@ Exemplo de retorno:
 
     if (groupIds.length > 0) {
       const groupTotalRows = await db
+        .connection('secondary')
         .from(env.get('TICKETS_AUXILIAR_TABLE'))
         .select('group_id')
         .count('* as total')
@@ -184,6 +185,7 @@ Exemplo de retorno:
       }
 
       const groupValidatedRows = await db
+        .connection('secondary')
         .from(env.get('TICKETS_AUXILIAR_TABLE'))
         .select('group_id')
         .count('* as total')
